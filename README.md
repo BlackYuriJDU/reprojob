@@ -108,8 +108,8 @@ Run `reprojob --version` to print the installed version, or `reprojob <subcomman
 | `reprojob kaggle build JOB` | `--owner USER` (req), `--out DIR` (req), `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Build a deterministic offline Kaggle kernel folder from committed `HEAD` |
 | `reprojob kaggle submit JOB` | `--root DIR`, `--jobs-dir DIR`, `--config FILE`, `--receipt FILE` | Build and push a private Kaggle kernel and save a submit receipt (default `out/kaggle/receipts/<job>.json`) |
 | `reprojob kaggle status JOB` | `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Check the current execution state of a Kaggle kernel |
-| `reprojob kaggle collect JOB` | `--out DIR` (req), `--expect-bundle SHA`, `--receipt FILE`, `--allow-unbound`, `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Download outputs into an empty staging dir, verify against the submit receipt (or `--expect-bundle`), and install into `--out` (exits `75` if pending) |
-| `reprojob kaggle verify DIR` | `--expect-bundle SHA`, `--receipt FILE`, `--result-dir NAME` | Verify an already-downloaded Kaggle output directory (marks unbound inspection with `"unbound": true`) |
+| `reprojob kaggle collect JOB` | `--out DIR` (req), `--expect-bundle SHA`, `--receipt FILE`, `--allow-unbound`, `--strict`, `--root DIR`, `--jobs-dir DIR`, `--config FILE` | Download outputs into an empty staging dir, verify against the submit receipt (or `--expect-bundle`), and install into `--out` (exits `75` if pending) |
+| `reprojob kaggle verify DIR` | `--expect-bundle SHA`, `--receipt FILE`, `--result-dir NAME`, `--strict` | Verify an already-downloaded Kaggle output directory (marks unbound inspection with `"unbound": true`) |
 | `reprojob publish verify DIR` | `--root DIR`, `--config FILE`, `--require-file PATH` (repeatable), `--sidecar-suffix SUFFIX` | Verify `SHA256SUMS`, required licence/terms files, and optional sidecar checksums |
 | `reprojob publish hf DIR` | `--dataset NAME` or `--branch BRANCH`, `--commit SHA` (req), `--namespace USER_OR_ORG`, `--source LABEL`, `--root DIR`, `--config FILE` | Mirror verified files to a private Hugging Face dataset |
 | `reprojob publish kaggle DIR` | `--dataset NAME` or `--branch BRANCH`, `--commit SHA` (req), `--source LABEL`, `--root DIR`, `--config FILE` | Mirror verified files to a private Kaggle dataset (checking SDK return status) |
@@ -122,7 +122,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 
 - `jobs_dir`: directory containing `<job>.json` specs (default: `jobs`).
 - `[lock]`: optional `file`, `python_prefix` (e.g. `"3.12."`), `implementation` (default: `"CPython"`), and `packages` list checked for exact-match enforcement.
-  - **Lockfile format**: `[lock].file` must exist on disk when configured (missing lockfiles exit `2`) and parses plain `requirements.lock` / `requirements.txt` lines starting with `<package>==<version>` or `<package>[extras]==<version>` (normalizing names per PEP 503; blank lines, `#` comments, and `--hash=...` continuation lines are ignored). Every package listed in `lock.packages` must have an exact pin in the lockfile to satisfy `matches_lock`. `uv.lock`, `poetry.lock`, and PEP 508 environment-marker evaluation are not parsed yet.
+  - **Lockfile format**: `[lock].file` must exist on disk when configured (missing lockfiles exit `2`) and parses plain `requirements.lock` / `requirements.txt` lines starting with `<package>==<version>` or `<package>[extras]==<version>` (normalizing names per PEP 503; blank lines, `#` comments, and `--hash=...` continuation lines are ignored). Every package listed in `lock.packages` must have an exact pin in the lockfile to satisfy `matches_lock`; with no `lock.packages`, every pinned package is checked. `lock.packages` without `lock.file` is a config error. `uv.lock`, `poetry.lock`, and PEP 508 environment-marker evaluation are not parsed yet.
 - `[data]`:
   - `dir`: local extraction folder (default: `data-in`).
   - `ref_prefix`: private local Git ref namespace where fetched data branches are stored so they stay separate from normal `refs/heads/*` branches (default: `refs/reprojob-data`).
@@ -185,7 +185,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 | `0` | Success (all enforced checks passed) |
 | `1` | Verification failure (`kaggle verify`, `publish verify`) or Kaggle/publish runtime error |
 | `2` | Invalid CLI usage, bad job spec or config, missing configured lockfile, symlinked/unsafe inputs, non-empty `--out` directory, or Git error |
-| `3` | Job exited `0`, but `expect_stdout` or `expect_sha256` differed under a matching lock (`exact_checks_enforced: true`) |
+| `3` | Job exited `0`, but `expect_stdout` or `expect_sha256` differed under a matching lock (`exact_checks_enforced: true`); with `kaggle collect/verify --strict`, also when the kernel did not match the lock or exact checks differed without being enforced |
 | `75` | Kaggle kernel is still queued or running (`EX_TEMPFAIL` — run `reprojob kaggle collect` again later) |
 | `124` | Job exceeded `timeout_minutes` (kills the job's process group on POSIX) |
 | *other* | The compute job's own non-zero exit code (or `126`/`127` if `command[0]` cannot be executed) |
@@ -204,6 +204,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 
 - **`matches_lock: false` and `exact_checks_enforced: false`**: Your Python prefix, implementation, or checked package versions differ from `[lock]`. `reprojob` still runs the job and records exact-check outcomes in `manifest.json`, without failing with exit `3`. Inspect `manifest.json["environment"]` to see which version differed.
 - **Exit code `3` (`output differs from expect_stdout or expect_sha256`)**: Your runtime matches the lock (or no lock is configured), so exact checks are enforced. Compare `<out>/stdout.txt` against `expect_stdout` and inspect `manifest.json["expected_sha256"]`.
+- **`verify: warning: ...` on `reprojob kaggle collect` or `verify`**: The job exited `0`, but the kernel did not match the lock, or `expect_stdout` / `expect_sha256` differed without being enforced. A Kaggle container rarely matches a local lock, so this is a warning by default; pass `--strict` to make it exit `3`.
 - **Exit code `75` on `reprojob kaggle collect`**: Normal — the Kaggle kernel is still `queued`, `running`, or `new_script`. Wait and re-run `collect` later (the [example compute workflow](examples/workflows/compute.yml) collects using the `submit_run_id` of the workflow run that saved the receipt and treats `75` as a non-fatal notice).
 - **`no submit receipt found` or `submit receipt is for commit ...` on `reprojob kaggle collect`**: `collect` refuses unbound or stale runs by default. Re-run `reprojob kaggle submit`, pass `--receipt <file>` / `--expect-bundle <sha>`, or pass `--allow-unbound` explicitly.
 - **`contents do not match its fetched inventory` / `has no content inventory`**: A mounted data branch directory was modified after `fetch` or created without an inventory; re-run `reprojob fetch <job>`.

@@ -172,6 +172,8 @@ def lock_config_from_dict(raw: dict[str, Any], base: LockConfig | None = None) -
     packages = (
         _as_str_tuple(raw["packages"], "lock.packages") if "packages" in raw else base.packages
     )
+    if packages and lock_file is None:
+        raise ConfigError("lock.packages needs lock.file: package versions are read from the lockfile")
     return LockConfig(
         file=lock_file,
         python_prefix=python_prefix,

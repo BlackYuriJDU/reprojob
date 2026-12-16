@@ -13,6 +13,8 @@ Exit status:
     - ``0``: done (or job succeeded on collect/verify).
     - ``1``: kernel error or verification failure.
     - ``2``: invalid job specification, configuration, or CLI usage.
+    - ``3``: with ``--strict``, the job exited 0 but the lock did not match or exact checks
+      differed without being enforced (without ``--strict`` these are warnings).
     - ``75``: kernel is still queued or running (collect again later).
     - Otherwise: the job's own exit code recorded in ``manifest.json``.
 """
@@ -53,6 +55,7 @@ from reprojob.config import (
 )
 from reprojob.run import (
     JOB_NAME,
+    MISMATCH_EXIT,
     RESULT_DIR_NAME,
     SHA256_HEX,
     SLUG_PREFIX,
@@ -769,6 +772,7 @@ def _verify_dir(
     *,
     result_dir: str | None = None,
     receipt: dict[str, Any] | None = None,
+    strict: bool = False,
 ) -> tuple[int, bool]:
     out_resolved = out.resolve()
     boot_path = out / "kaggle_bootstrap.json"
@@ -1001,7 +1005,26 @@ def _verify_dir(
             indent=1,
         )
     )
+    problems = _unenforced_problems(manifest, env)
+    for problem in problems:
+        print(f"verify: warning: {problem}", file=sys.stderr)
+    if strict and problems and int(exit_code) == 0:
+        print("verify: --strict: treating the warnings above as a failed check", file=sys.stderr)
+        return MISMATCH_EXIT, True
     return int(exit_code), True
+
+
+def _unenforced_problems(manifest: dict[str, Any], env: dict[str, Any]) -> list[str]:
+    """Return what a zero exit code does not cover: lock mismatches and unenforced exact checks."""
+    problems: list[str] = []
+    if env.get("matches_lock") is False:
+        problems.append("the kernel environment does not match the configured lock")
+    if manifest.get("exact_checks_enforced") is False and (
+        manifest.get("stdout_matches_expected") is False
+        or manifest.get("expected_sha256_all_ok") is False
+    ):
+        problems.append("expect_stdout or expect_sha256 differed but was not enforced")
+    return problems
 
 
 def verify(
@@ -1010,6 +1033,7 @@ def verify(
     *,
     result_dir: str | None = None,
     receipt_path: Path | None = None,
+    strict: bool = False,
 ) -> int:
     """Verify downloaded Kaggle kernel output in ``out``.
 
@@ -1026,7 +1050,11 @@ def verify(
     Unbound verification (neither ``receipt_path`` nor ``expect_bundle``) is explicitly marked
     with ``"binding": "unbound"`` and ``"unbound": true`` in the printed JSON summary.
 
-    Returns ``manifest["exit_code"]`` on success, or ``1`` if verification fails.
+    A zero exit code does not cover a lock mismatch or exact checks that differed without being
+    enforced; both are printed as warnings, and ``strict=True`` turns them into exit ``3``.
+
+    Returns ``manifest["exit_code"]`` on success (``3`` under ``strict`` as above), or ``1`` if
+    verification fails.
     """
     loaded_receipt: dict[str, Any] | None = None
     if receipt_path is not None:
@@ -1047,6 +1075,7 @@ def verify(
         expect_bundle,
         result_dir=result_dir,
         receipt=loaded_receipt,
+        strict=strict,
     )
     return rc
 
@@ -1102,6 +1131,7 @@ def collect(
     jobs_dir: Path | None = None,
     receipt_path: Path | None = None,
     allow_unbound: bool = False,
+    strict: bool = False,
 ) -> int:
     """Download and verify results for ``job`` into a fresh staging directory, or exit ``75`` if pending.
 
@@ -1191,6 +1221,7 @@ def collect(
             expect_bundle,
             result_dir=result_dir,
             receipt=loaded_receipt,
+            strict=strict,
         )
         if not verified_ok:
             return 1
@@ -1251,6 +1282,13 @@ def main(argv: list[str] | None = None, client: KaggleClient | None = None) -> i
     p_verify.add_argument("--expect-bundle", help="bundle_sha256 printed by submit")
     p_verify.add_argument("--receipt", type=Path, help="submit receipt JSON path")
     p_verify.add_argument("--result-dir", help="override expected result subfolder name")
+    for p in (p_collect, p_verify):
+        p.add_argument(
+            "--strict",
+            action="store_true",
+            help="exit 3 when the job exited 0 but the lock did not match or exact checks "
+            "differed without being enforced",
+        )
 
     args = ap.parse_args(argv)
     try:
@@ -1260,6 +1298,7 @@ def main(argv: list[str] | None = None, client: KaggleClient | None = None) -> i
                 args.expect_bundle,
                 result_dir=args.result_dir,
                 receipt_path=args.receipt,
+                strict=args.strict,
             )
         root = args.root.resolve()
         use_receipt = False
@@ -1307,6 +1346,7 @@ def main(argv: list[str] | None = None, client: KaggleClient | None = None) -> i
             jobs_dir=args.jobs_dir,
             receipt_path=args.receipt,
             allow_unbound=args.allow_unbound,
+            strict=args.strict,
         )
     except (JobError, ConfigError, subprocess.CalledProcessError) as exc:
         print(f"reprojob kaggle: {exc}", file=sys.stderr)
