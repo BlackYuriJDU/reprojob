@@ -796,7 +796,14 @@ def environment(
 ) -> dict[str, Any]:
     """Inspect the Python interpreter, checked packages, lock status, and host hardware."""
     lock_cfg = lock_config or LockConfig()
-    checked_packages = [normalize_package_name(p) for p in lock_cfg.packages]
+    pins = lock_pins(root, lock_cfg.file)
+    # With a lockfile but no explicit package list, every pinned package is checked, so
+    # "matches_lock" never passes on the Python version alone.
+    checked_packages = (
+        [normalize_package_name(p) for p in lock_cfg.packages]
+        if lock_cfg.packages
+        else sorted(pins)
+    )
     probe = (
         "import importlib.metadata as md, json, platform, sys\n"
         "pkgs = {}\n"
@@ -827,7 +834,6 @@ def environment(
             "packages": {p: None for p in checked_packages},
         }
 
-    pins = lock_pins(root, lock_cfg.file)
     expected_pkgs = {p: pins.get(p) for p in checked_packages} if lock_cfg.file is not None else {}
     lock_file_sha256 = (
         sha256_file(root / safe_relpath(lock_cfg.file, "lock.file"))
