@@ -24,9 +24,11 @@ from pathlib import Path
 from reprojob.config import ConfigError, ReprojobConfig, load_config
 from reprojob.run import (
     COMMIT_MARKER,
+    GIT_SAFE_OPTIONS,
     JobError,
     compute_data_inventory,
     data_inventory_path,
+    git_env,
     load_job,
     resolve_jobs_dir,
     safe_relpath,
@@ -37,7 +39,7 @@ _COMMIT_HEX = re.compile(r"^[0-9a-f]{40}$")
 
 
 def _git_env(token: str | None) -> dict[str, str]:
-    env = dict(os.environ)
+    env = git_env()
     if token:
         raw_count = env.get("GIT_CONFIG_COUNT", "0").strip()
         try:
@@ -86,9 +88,10 @@ def _extract_archive_atomically(
     tmp_inv: Path | None = None
     try:
         proc = subprocess.Popen(
-            ["git", "-C", str(root), "archive", "--format=tar", commit],
+            ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "archive", "--format=tar", commit],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=git_env(),
         )
         assert proc.stdout is not None
         tar_err: BaseException | None = None
@@ -200,6 +203,7 @@ def fetch(
             subprocess.run(
                 [
                     "git",
+                    *GIT_SAFE_OPTIONS,
                     "-C",
                     str(root),
                     "fetch",
@@ -215,10 +219,11 @@ def fetch(
                 env=env,
             )
             commit = subprocess.run(
-                ["git", "-C", str(root), "rev-parse", f"{local_ref}^{{commit}}"],
+                ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "rev-parse", f"{local_ref}^{{commit}}"],
                 check=True,
                 capture_output=True,
                 text=True,
+                env=env,
             ).stdout.strip()
             if not _COMMIT_HEX.fullmatch(commit):
                 raise JobError(f"resolved ref {local_ref!r} is not a 40-hex commit SHA: {commit!r}")

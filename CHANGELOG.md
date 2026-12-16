@@ -5,6 +5,11 @@
 - `reprojob kaggle collect` and `kaggle verify` warn when the job exited 0 but the kernel did not match the lock, or exact checks differed without being enforced. The new `--strict` option turns these warnings into exit `3`.
 - A lockfile without a `lock.packages` list now checks every pinned package, so `matches_lock` no longer passes on the Python version alone. This can turn `matches_lock` from true to false for existing configs.
 - `lock.packages` without `lock.file` is now a config error (before, the packages were silently not checked).
+- Jobs now inherit only an allow-list of environment variables (`PATH`, `HOME`, locale, temp directories, Python and thread-count settings, Windows system variables). Name anything else in the new `pass_env` job key. This is a breaking change for jobs that read a token or setting from the environment.
+- reprojob's Git commands ignore system and global Git config, never prompt for credentials, and never run a configured file system monitor or the `ext::` transport. Set `REPROJOB_GIT_CONFIG=inherit` to use your Git config again.
+- `[data.refs]` values must be full, safe Git ref names under `refs/`.
+- `git_commit` and `inputs_dirty` come from Git whenever the root is a Git checkout; `BUNDLE_INFO.json` is only used inside an extracted bundle.
+- Symlinks a job leaves in its work tree are listed in the new `result_symlinks` manifest field instead of being skipped, and a file whose execute bit changed counts as a changed result.
 
 ## 0.1.0 (2026-12-07)
 

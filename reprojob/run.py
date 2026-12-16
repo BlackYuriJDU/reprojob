@@ -11,6 +11,8 @@ Required keys:
 
 Optional keys:
     - ``env`` (dict[str, str]): extra environment variables merged into the subprocess environment.
+    - ``pass_env`` (list[str]): names of variables from the caller's environment to pass to the job,
+      on top of the default allow-list (``JOB_ENV_ALLOWLIST``). Nothing else is inherited.
     - ``expect_stdout`` (str): repository-relative file inside ``paths`` that stdout must match.
     - ``expect_sha256`` (dict[str, str]): output path to 64-hex lower-case SHA-256 digest (cannot
       match any pattern in ``results_exclude``).
@@ -75,6 +77,61 @@ TIMEOUT_EXIT = 124
 MISMATCH_EXIT = 3
 MANIFEST_VERSION = 1
 
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+SYMLINK_PREFIX = "symlink:"
+
+# Variables a job inherits from the caller without being listed in ``pass_env``: what an
+# interpreter, a shell and common numeric libraries need to start, and nothing that usually
+# holds a credential. Everything else must be named in the job's ``pass_env``.
+JOB_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "USERNAME",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TERM",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "PYTHONPATH",
+        "PYTHONHASHSEED",
+        "PYTHONUTF8",
+        "PYTHONIOENCODING",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "CUDA_VISIBLE_DEVICES",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    }
+)
+JOB_ENV_ALLOWED_PREFIXES = ("LC_",)
+
+# Options for every Git command reprojob runs: never start a file system monitor, and never
+# use the ``ext::`` transport, whatever the repository's own config says.
+GIT_SAFE_OPTIONS = ("-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never")
+
 KNOWN_JOB_KEYS = {
     "description",
     "paths",
@@ -82,6 +139,7 @@ KNOWN_JOB_KEYS = {
     "command",
     "timeout_minutes",
     "env",
+    "pass_env",
     "kaggle",
     "expect_stdout",
     "expect_sha256",
@@ -259,6 +317,14 @@ def parse_job_bytes(
         raise JobError(f"{source}: env must map strings to strings")
     spec["env"] = env
 
+    if "pass_env" in spec:
+        pass_env = spec["pass_env"]
+        if not isinstance(pass_env, list) or not all(
+            isinstance(n, str) and ENV_NAME.fullmatch(n) for n in pass_env
+        ):
+            raise JobError(f"{source}: pass_env must be a list of environment variable names")
+        spec["pass_env"] = sorted(set(pass_env))
+
     if "expect_stdout" in spec:
         exp = safe_relpath(spec["expect_stdout"], "expect_stdout")
         if not any(exp == p or exp.startswith(p.rstrip("/") + "/") for p in spec["paths"]):
@@ -353,7 +419,12 @@ def load_job(
 
 
 def snapshot(tree: Path, *, skip_paths: Collection[str] = ()) -> dict[str, str]:
-    """Return a mapping of relative POSIX file paths to SHA-256 digests under ``tree``."""
+    """Return a mapping of relative POSIX paths under ``tree`` to what each one holds.
+
+    A regular file maps to the SHA-256 digest of its bytes. A symlink, to a file or a
+    directory, maps to ``"symlink:<target>"`` and is never followed, so a link that a job
+    leaves behind is recorded instead of being skipped.
+    """
     skip_set = set(skip_paths)
     out: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(tree):
@@ -365,13 +436,69 @@ def snapshot(tree: Path, *, skip_paths: Collection[str] = ()) -> dict[str, str]:
             rel_d = d if rel_root == "." else f"{rel_root}/{d}"
             if rel_d in skip_set:
                 continue
+            dp = Path(dirpath) / d
+            if dp.is_symlink():
+                out[rel_d] = SYMLINK_PREFIX + os.readlink(dp)
+                continue
             kept_dirs.append(d)
         dirnames[:] = kept_dirs
         for fn in sorted(filenames):
             p = Path(dirpath) / fn
-            if p.is_file() and not p.is_symlink():
-                out[p.relative_to(tree).as_posix()] = sha256_file(p)
+            rel = p.relative_to(tree).as_posix()
+            if p.is_symlink():
+                out[rel] = SYMLINK_PREFIX + os.readlink(p)
+            elif p.is_file():
+                out[rel] = sha256_file(p)
     return out
+
+
+def _executable_files(tree: Path, entries: dict[str, str]) -> set[str]:
+    """Return the regular files among ``entries`` that have an execute bit set."""
+    out: set[str] = set()
+    for rel, value in entries.items():
+        if value.startswith(SYMLINK_PREFIX):
+            continue
+        with contextlib.suppress(OSError):
+            if os.lstat(tree / rel).st_mode & 0o111:
+                out.add(rel)
+    return out
+
+
+def job_environment(spec: dict[str, Any], base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return the environment for a job's process.
+
+    Only variables in :data:`JOB_ENV_ALLOWLIST`, locale variables (``LC_*``) and names the job
+    lists in ``pass_env`` are taken from ``base`` (default: ``os.environ``); the job's own
+    ``env`` is applied on top.
+    """
+    source = dict(os.environ if base is None else base)
+    windows = os.name == "nt"
+    wanted = set(JOB_ENV_ALLOWLIST) | set(spec.get("pass_env", ()))
+    if windows:
+        wanted = {w.upper() for w in wanted}
+    env: dict[str, str] = {}
+    for key, value in source.items():
+        cmp_key = key.upper() if windows else key
+        if cmp_key in wanted or cmp_key.startswith(JOB_ENV_ALLOWED_PREFIXES):
+            env[key] = value
+    env.update(spec.get("env", {}))
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def git_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Return the environment for Git commands reprojob runs.
+
+    System and global Git config are ignored and Git never prompts for credentials, unless
+    ``REPROJOB_GIT_CONFIG=inherit`` is set. Credentials for ``reprojob fetch`` come from
+    ``REPROJOB_GIT_TOKEN`` or ``GH_TOKEN``.
+    """
+    env = dict(os.environ if base is None else base)
+    if env.get("REPROJOB_GIT_CONFIG", "").strip().lower() != "inherit":
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 def _check_no_symlinks(root: Path, rel: str) -> None:
@@ -702,10 +829,18 @@ def mount_data(
     return commits
 
 
+def _is_bundle(root: Path) -> bool:
+    """Return whether ``root`` is an extracted Kaggle bundle rather than a Git checkout."""
+    return (root / "BUNDLE_INFO.json").is_file() and not (root / ".git").exists()
+
+
 def git_commit(root: Path) -> str | None:
-    """Return the commit SHA from ``BUNDLE_INFO.json`` or ``git rev-parse HEAD``."""
+    """Return the commit SHA from ``git rev-parse HEAD``.
+
+    Only an extracted bundle with no ``.git`` falls back to ``BUNDLE_INFO.json``.
+    """
     info = root / "BUNDLE_INFO.json"
-    if info.is_file():
+    if _is_bundle(root):
         try:
             data = json.loads(info.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -716,11 +851,12 @@ def git_commit(root: Path) -> str | None:
         return commit if isinstance(commit, str) else None
     try:
         res = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
+            env=git_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -729,15 +865,27 @@ def git_commit(root: Path) -> str | None:
 
 def git_dirty(root: Path, paths: list[str]) -> bool | None:
     """Return whether ``paths`` have uncommitted Git changes under ``root``."""
-    if (root / "BUNDLE_INFO.json").is_file():
+    if _is_bundle(root):
         return False
     try:
         res = subprocess.run(
-            ["git", "-c", "core.quotePath=false", "-C", str(root), "status", "--porcelain", "--", *paths],
+            [
+                "git",
+                *GIT_SAFE_OPTIONS,
+                "-c",
+                "core.quotePath=false",
+                "-C",
+                str(root),
+                "status",
+                "--porcelain",
+                "--",
+                *paths,
+            ],
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
+            env=git_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -1020,6 +1168,7 @@ def run(
     work = out / "work"
     copy_inputs(root, spec["paths"], work)
     before = snapshot(work)
+    before_exec = _executable_files(work, before)
     effective_data_mode = data_mode or spec.get("data_mode") or cfg.data.mode
     data_commits, data_inputs = _mount_data_with_inventory(
         root,
@@ -1033,7 +1182,7 @@ def run(
         raise JobError(f"workdir {spec['workdir']!r} is not a directory")
     python = sys.executable
     cmd = [python if c == "{python}" else c for c in spec["command"]]
-    env = {**os.environ, **spec["env"], "PYTHONDONTWRITEBYTECODE": "1"}
+    env = job_environment(spec)
     started, t0 = utc_now(), time.monotonic()
     timed_out = False
     with (out / "stdout.txt").open("wb") as so, (out / "stderr.txt").open("wb") as se:
@@ -1088,13 +1237,26 @@ def run(
 
     mounted_paths = {f"{data_dir}/{branch}" for branch in spec["data_branches"]}
     after = snapshot(work, skip_paths=mounted_paths)
+    after_exec = _executable_files(work, after)
     results: list[dict[str, Any]] = []
+    result_symlinks: list[dict[str, str]] = []
     excluded = 0
     for rel, digest in sorted(after.items()):
-        if before.get(rel) == digest:
+        mode_changed = rel in before and (rel in before_exec) != (rel in after_exec)
+        if before.get(rel) == digest and not mode_changed:
             continue
         if any(fnmatch.fnmatch(rel, g) for g in spec["results_exclude"]):
             excluded += 1
+            continue
+        if digest.startswith(SYMLINK_PREFIX):
+            # Never follow a link the job made: record where it points instead.
+            result_symlinks.append(
+                {
+                    "path": rel,
+                    "target": digest[len(SYMLINK_PREFIX) :],
+                    "status": "changed" if rel in before else "new",
+                }
+            )
             continue
         dst = out / "results" / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1147,6 +1309,7 @@ def run(
             "digests": before,
         },
         "results": results,
+        "result_symlinks": result_symlinks,
         "results_excluded": excluded,
         "stdout_matches_expected": stdout_ok,
         "expected_sha256": sums,
@@ -1171,6 +1334,11 @@ def run(
         f"job {name}: exit {code}{note}, {wall:.1f} s, "
         f"{len(results)} result files, manifest {out / 'manifest.json'}"
     )
+    if result_symlinks:
+        print(
+            f"job {name}: {len(result_symlinks)} symlinks left in the work tree were recorded "
+            "in result_symlinks and not copied"
+        )
     return code
 
 

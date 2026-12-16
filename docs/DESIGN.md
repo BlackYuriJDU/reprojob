@@ -26,7 +26,8 @@ Each job lives at `<jobs_dir>/<job>.json`, where `<job>` matches `^[a-z0-9][a-z0
 | `workdir` | `string` | Yes | Safe repository-relative **directory** inside one of `paths` |
 | `command` | `list[string]` | Yes | Non-empty argv list; `{python}` expands to `sys.executable` |
 | `timeout_minutes` | `int` | Yes | Integer from `1` to `720` |
-| `env` | `dict[string, string]` | No | Extra environment variables merged into the subprocess environment |
+| `env` | `dict[string, string]` | No | Extra environment variables set for the job's process |
+| `pass_env` | `list[string]` | No | Names of variables to pass through from the caller's environment. A job inherits only a short allow-list (`PATH`, `HOME`, locale, temp dirs, Python and thread-count settings, Windows system variables) plus the names listed here; tokens such as `GH_TOKEN`, `KAGGLE_API_TOKEN` or `HF_TOKEN` reach a job only if it names them |
 | `expect_stdout` | `string` | No | Safe relative path inside `paths` that `stdout.txt` must match byte-for-byte |
 | `expect_sha256` | `dict[string, string]` | No | Map of relative output paths to 64-char lower-case SHA-256 digests (rejected at load time if any path matches `results_exclude`) |
 | `results_exclude` | `list[string]` | No | Glob patterns (`fnmatch.fnmatch` on relative POSIX paths, where `*` matches `/`) of changed/new files omitted from `results/` |
@@ -46,6 +47,8 @@ Every repository-relative path in a job spec, configuration (`jobs_dir`, `lock.f
 
 Additionally, `reprojob run` refuses symlinks anywhere in `spec["paths"]`, requires `--out` to stay outside `spec["paths"]` and mounted data branch directories, validates `workdir` and `expect_stdout` upfront, captures pre-run `git_commit`, `inputs_dirty`, and `expect_stdout` bytes before copying/executing, runs timeouts against the child's process group on POSIX (`start_new_session=True`), and uses a unique per-run suffix when `--out` is omitted.
 
+Every Git command `reprojob` runs ignores system and global Git config (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL` set to the null device), never prompts for credentials, and passes `-c core.fsmonitor=false -c protocol.ext.allow=never`. Set `REPROJOB_GIT_CONFIG=inherit` to use your global and system config again. `git_commit` and `inputs_dirty` come from Git whenever `--root` is a Git checkout; `BUNDLE_INFO.json` is used only inside an extracted bundle that has no `.git`.
+
 ## Manifest Schema (`manifest.json`)
 
 Every `reprojob run` writes `<out>/manifest.json` (`manifest_version: 1`) together with `stdout.txt`, `stderr.txt`, and `results/`:
@@ -53,7 +56,7 @@ Every `reprojob run` writes `<out>/manifest.json` (`manifest_version: 1`) togeth
 - Provenance: `job`, `job_file_sha256`, `job_spec` (written verbatim — never put secrets in `job_spec.env`), `command`, `git_commit`, `inputs_dirty`, `data_branches`, `data_inputs` (per-branch verified inventory summary: `commit`, `files`, `symlinks`, `inventory_sha256`), `data_mode`
 - Timing and outcome: `started_utc`, `finished_utc`, `wall_seconds`, `exit_code`, `timed_out`
 - Environment: `interpreter`, `python`, `implementation`, `packages`, `lock_file`, `lock_file_sha256`, `lock_python_prefix`, `lock_packages`, `matches_lock`, `platform`, `machine`, `cpus`, `cpu_model`, `mem_total_mb`, `backend`, `github_run`, `codespace`
-- Integrity: `inputs` (`files`, `sha256_of_listing`, `digests`), `results` (`path`, `sha256`, `bytes`, `status`), `results_excluded`, `removed_inputs`, `stdout_sha256`, `stderr_sha256`
+- Integrity: `inputs` (`files`, `sha256_of_listing`, `digests`), `results` (`path`, `sha256`, `bytes`, `status`; a file whose only change is its execute bit counts as `changed`), `result_symlinks` (`path`, `target`, `status` for symlinks the job left in `work/`; they are recorded, never followed or copied), `results_excluded`, `removed_inputs`, `stdout_sha256`, `stderr_sha256`
 - Exact checks: `stdout_matches_expected`, `expected_sha256`, `expected_sha256_all_ok`, `exact_checks_enforced`
 
 ## Lock-Aware Exact Checks

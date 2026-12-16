@@ -129,7 +129,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
   - `remote`: Git remote name (default: `origin`; cannot start with `-`).
   - `mode`: `"symlink"` (default), `"hardlink"`, or `"copy"`.
   - `allowed_branches`: explicit allowlist of data branch names jobs may request.
-  - `[data.refs]`: optional table mapping a logical branch name to a full remote Git ref (e.g. `sample-data = "refs/tags/v1.0"`; defaults to `refs/heads/<branch>` when omitted; keys listed here are also allowed).
+  - `[data.refs]`: optional table mapping a logical branch name to a full remote Git ref (e.g. `sample-data = "refs/tags/v1.0"`; defaults to `refs/heads/<branch>` when omitted; keys listed here are also allowed). Each value must start with `refs/` and use only letters, digits, `.`, `_`, `-` and `/`, with no `..`, empty parts, parts starting with `.`, or parts ending in `.lock`.
 - `[kaggle]`:
   - `slug_prefix`: prefix added to the URL-safe Kaggle kernel identifier, forming `<owner>/<slug_prefix>-<job>` (default: `reprojob`).
   - `result_dir`: subfolder written under `/kaggle/working/` (default: `reprojob-result`).
@@ -159,6 +159,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 |---|---|---|
 | `REPROJOB_CONFIG` | all commands | Path to a `reprojob.toml`, `reprojob.json`, or `pyproject.toml` (`[tool.reprojob]`) file (used when `--config` is omitted) |
 | `REPROJOB_BACKEND` | `run` (set automatically in Kaggle bundles) | Backend label stored in `manifest.json["environment"]["backend"]` (default: `"local"`) |
+| `REPROJOB_GIT_CONFIG` | `fetch`, `run`, `kaggle` | Set to `inherit` to let reprojob's Git commands read your system and global Git config (ignored by default) |
 | `REPROJOB_GIT_TOKEN` | `fetch` | GitHub access token passed via `GIT_CONFIG_*` HTTP header (never CLI args) for private data branches |
 | `GH_TOKEN` | `fetch` (and `datapub.yml`) | Fallback GitHub token for `fetch` when `REPROJOB_GIT_TOKEN` is unset |
 | `REPROJOB_KAGGLE_WORKING` | generated Kaggle script | Overrides `/kaggle/working` when testing a built Kaggle script locally |
@@ -194,6 +195,9 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 
 - **Not a sandbox or container**: `reprojob run` isolates only the working directory (`<out>/work`). The job runs as your current OS user with your environment, network, and filesystem permissions.
 - **Never put secrets in job `env`**: `reprojob run` writes `job_spec` (including its `env` map) verbatim into `manifest.json`. Pass credentials via process environment variables or CI secrets, never in `<job>.json`.
+- **A job inherits only an allow-list of variables**: `PATH`, `HOME`, user and shell names, locale (`LANG`, `LC_*`, `TZ`), temp directories, Python settings (`PYTHONPATH`, `PYTHONHASHSEED`, `VIRTUAL_ENV`, ...), CA bundle paths, thread counts (`OMP_NUM_THREADS`, ...), `CUDA_VISIBLE_DEVICES` and Windows system variables. Anything else, such as `GH_TOKEN`, `KAGGLE_API_TOKEN`, `HF_TOKEN` or proxy settings, reaches the job only if its `pass_env` list names it (for example `"pass_env": ["MY_API_TOKEN"]`). `pass_env` holds names only, so the values never appear in `manifest.json`.
+- **Git config**: reprojob's own Git commands ignore system and global Git config and never run a configured file system monitor or the `ext::` transport. Private data branches are fetched with `REPROJOB_GIT_TOKEN` or `GH_TOKEN`; set `REPROJOB_GIT_CONFIG=inherit` if you rely on a credential helper or `safe.directory` in your global config.
+- **Symlinks in outputs**: a symlink the job leaves in `work/` is listed under `result_symlinks` in `manifest.json` with its target, and is never followed or copied into `results/`.
 - **Symlink rejection**: `reprojob run` rejects symlinks in declared input `paths` (and `mount_data` rejects symlinks escaping the fetched data tree), `reprojob kaggle bundle` rejects committed symlinks (`120000`), and `reprojob kaggle verify` / `reprojob publish verify` reject symlinks before resolving paths.
 - **Data-branch mounts and content inventories**: `reprojob fetch` archives the resolved commit SHA and writes a SHA-256 content inventory; `reprojob run` verifies mounted data against that inventory before mounting and re-verifies shared sources after execution. Default `symlink` (and `hardlink`) mounts still share OS permissions (`chmod 0o444` is planned for 0.3.0), so pass `--data-mode copy` (or set `data_mode = "copy"`) when a job might write into data paths.
 - **Kaggle result isolation and receipt binding**: `reprojob kaggle collect` requires a fresh empty `--out` directory, downloads into a clean staging directory, refuses empty downloads or unlisted files under `results/`, reconciles `kaggle_bootstrap.json` with `manifest.json`, and checks the submission ID against the receipt. Where the Kaggle SDK supports versioned kernel refs, collection requests the version recorded in the receipt. Use the receipt to identify a specific execution. `--expect-bundle` alone does not identify an execution, and `--allow-unbound` enables inspection without either check.
@@ -212,6 +216,8 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 - **`bundle is ... bytes, more than ...`**: The compressed bundle exceeded `[kaggle].max_bundle_bytes` (default 4 MB). Narrow `paths`, move data out of Git into a private Kaggle dataset (`reprojob publish kaggle` + `kaggle.dataset_sources`), or raise `max_bundle_bytes` in `reprojob.toml`.
 - **`output directory ... is not empty`**: `reprojob run` and `reprojob kaggle collect` refuse to overwrite previous results. Remove the folder, choose a fresh `--out`, or omit `--out` on `reprojob run` for a unique timestamped folder.
 - **Windows symlink errors**: `mount_data()` automatically falls back to hardlinks/copies when `Path.symlink_to` raises `OSError`, or you can pass `--data-mode copy` explicitly.
+- **A job can no longer see a token or setting it used to read from the environment**: jobs inherit only an allow-list of variables. Add the names the job needs to its `pass_env` list.
+- **`git_commit: null` or `fetch` fails with `dubious ownership` or an authentication error**: reprojob ignores your global Git config, including `safe.directory` and credential helpers. Fetch private data with `REPROJOB_GIT_TOKEN` or `GH_TOKEN`, or set `REPROJOB_GIT_CONFIG=inherit`.
 - **`KAGGLE_API_TOKEN is not set`**: Export `KAGGLE_API_TOKEN` in your environment; `~/.kaggle/kaggle.json` alone is not read by `reprojob`.
 
 ## Documentation
