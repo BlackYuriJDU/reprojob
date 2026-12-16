@@ -54,12 +54,14 @@ from reprojob.config import (
     load_config,
 )
 from reprojob.run import (
+    GIT_SAFE_OPTIONS,
     JOB_NAME,
     MISMATCH_EXIT,
     RESULT_DIR_NAME,
     SHA256_HEX,
     SLUG_PREFIX,
     JobError,
+    git_env,
     parse_job_bytes,
     resolve_lock_config,
     safe_relpath,
@@ -250,10 +252,11 @@ def kernel_slug(job: str, prefix: str = DEFAULT_SLUG_PREFIX) -> str:
 
 def _git(root: Path, *args: str) -> bytes:
     return subprocess.run(
-        ["git", "-c", "core.quotePath=false", "-C", str(root), *args],
+        ["git", *GIT_SAFE_OPTIONS, "-c", "core.quotePath=false", "-C", str(root), *args],
         capture_output=True,
         check=True,
         timeout=120,
+        env=git_env(),
     ).stdout
 
 

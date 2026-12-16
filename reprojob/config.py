@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -142,6 +143,22 @@ def _as_str_dict(value: Any, what: str) -> dict[str, str]:
     return dict(value)
 
 
+_DATA_REF = re.compile(r"^refs/[A-Za-z0-9._/-]{1,200}$")
+
+
+def _validate_data_ref(ref: str, what: str) -> str:
+    """Accept only a full Git ref name under ``refs/`` that is safe to put in a refspec."""
+    parts = ref.split("/")
+    if (
+        not _DATA_REF.fullmatch(ref)
+        or ".." in ref
+        or any(not p or p.startswith(".") or p.endswith(".lock") for p in parts)
+        or ref.endswith(".")
+    ):
+        raise ConfigError(f"{what}: invalid Git ref {ref!r} (use a full ref such as refs/tags/v1)")
+    return ref
+
+
 def _as_bool(value: Any, what: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"{what} must be a boolean")
@@ -213,7 +230,10 @@ def config_from_dict(raw: dict[str, Any]) -> ReprojobConfig:
     allowed_branches = _as_str_tuple(
         data_raw.get("allowed_branches", ()), "data.allowed_branches"
     )
-    refs = _as_str_dict(data_raw.get("refs", {}), "data.refs")
+    refs = {
+        name: _validate_data_ref(ref, f"data.refs.{name}")
+        for name, ref in _as_str_dict(data_raw.get("refs", {}), "data.refs").items()
+    }
     data_cfg = DataConfig(
         dir=data_dir,
         ref_prefix=ref_prefix,
