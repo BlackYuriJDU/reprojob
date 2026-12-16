@@ -23,6 +23,16 @@ from tests._helpers import FakeKaggle, git, make_repo, toy_job
 
 
 class KaggleJobTest(unittest.TestCase):
+    def test_missing_username_is_a_job_error(self) -> None:
+        client = kaggle_mod.RealKaggle.__new__(kaggle_mod.RealKaggle)
+        for config in ({}, {"username": None}, {"username": "   "}):
+            with self.subTest(config=config):
+                client.api = SimpleNamespace(config_values=config)
+                with self.assertRaisesRegex(run_mod.JobError, "username"):
+                    client.username()
+        client.api = SimpleNamespace(config_values={"username": "demo"})
+        self.assertEqual(client.username(), "demo")
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
