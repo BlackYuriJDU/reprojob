@@ -178,7 +178,10 @@ class RealKaggle:
 
     def username(self) -> str:
         """Return the authenticated Kaggle account username."""
-        return str(self.api.config_values["username"])
+        username = self.api.config_values.get("username")
+        if not isinstance(username, str) or not username.strip():
+            raise JobError("Kaggle did not return an account username")
+        return username
 
     def push(self, folder: Path, timeout_seconds: int) -> tuple[str, int | None, str | None]:
         """Push ``folder`` as a Kaggle kernel with ``timeout_seconds``."""
