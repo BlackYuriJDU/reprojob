@@ -199,9 +199,21 @@ class RealKaggle:
         return (st.name if hasattr(st, "name") else str(st)).lower(), r.failure_message or None
 
     def collection_ref(self, ref: str, version: int | None) -> str:
-        """Use a version-scoped ref when the installed SDK supports version labels."""
-        if version is not None and callable(getattr(self.api, "_kernel_version_label", None)):
+        """Use a version-scoped ref when the installed SDK supports version labels.
+
+        The SDK has no public way to ask for this, so support is detected through its private
+        ``_kernel_version_label`` helper. Without it the latest version is collected, and the
+        bundle binding against the submit receipt is what ties the output to the submission.
+        """
+        if version is None:
+            return ref
+        if callable(getattr(self.api, "_kernel_version_label", None)):
             return f"{ref}/{version}"
+        print(
+            f"collect: the installed kaggle package cannot ask for version {version}; "
+            "collecting the latest version, which must still match the submit receipt",
+            file=sys.stderr,
+        )
         return ref
 
     def output(self, ref: str, path: Path) -> list[str]:

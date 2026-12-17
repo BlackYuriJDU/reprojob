@@ -12,7 +12,6 @@
 - JSON Schema file exported for job specifications (`schemas/job.schema.json`) to enable editor autocompletion and validation.
 
 ### 0.3.0 — Extended Backends and Artifact Inspection
-- Optional read-only file-permission hardening (`chmod 0o444`) during `fetch` so symlink-mounted data cannot be accidentally overwritten by a job script.
 - Online remote dataset version and digest capture at `reprojob kaggle submit` time for `kaggle.dataset_sources` and `model_sources`.
 - Richer lockfile parsers (support for `uv.lock` and `pip freeze` / PEP 508 environment markers in addition to `requirements.lock`).
 - Structured `--json` output mode across all CLI subcommands for scripting and CI pipelines.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -588,7 +589,12 @@ class KaggleJobTest(unittest.TestCase):
             adapter.status(ref)
         scoped_sdk.kernels_status.assert_called_once_with(ref)
         del scoped_sdk._kernel_version_label
-        self.assertEqual(adapter.collection_ref("someone/reprojob-toy", 2), "someone/reprojob-toy")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(
+                adapter.collection_ref("someone/reprojob-toy", 2), "someone/reprojob-toy"
+            )
+        self.assertIn("cannot ask for version 2", err.getvalue())
 
     def test_collect_refuses_empty_download_reused_dir_and_requires_binding(self) -> None:
         """Refuse empty downloads, reused non-empty dirs, and unbound collect by default."""

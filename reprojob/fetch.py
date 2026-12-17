@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import json
 import os
 import re
-import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -26,6 +27,7 @@ from reprojob.run import (
     COMMIT_MARKER,
     GIT_SAFE_OPTIONS,
     JobError,
+    _rmtree_force,
     compute_data_inventory,
     data_inventory_path,
     git_env,
@@ -75,6 +77,20 @@ def _fetch_lock(data_root: Path) -> Iterator[None]:
         yield
 
 
+def _make_files_read_only(tree: Path) -> None:
+    """Clear the write bits on every regular file under ``tree`` (directories stay writable).
+
+    Jobs see fetched data through their data mount; read-only files make an accidental write
+    fail instead of changing the shared copy. A process running as root ignores these bits.
+    """
+    for dirpath, _dirnames, filenames in os.walk(tree):
+        for name in filenames:
+            path = Path(dirpath) / name
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode):
+                os.chmod(path, stat.S_IMODE(st.st_mode) & ~0o222)
+
+
 def _extract_archive_atomically(
     root: Path,
     data_root: Path,
@@ -120,6 +136,7 @@ def _extract_archive_atomically(
                 rc, proc.args, stderr=stderr_bytes.decode(errors="replace")
             )
         (staging / COMMIT_MARKER).write_text(commit + "\n", encoding="utf-8")
+        _make_files_read_only(staging)
         inv = compute_data_inventory(staging, branch, commit)
         inv_path = data_inventory_path(data_root, branch)
         if inv_path.parent.is_symlink() or inv_path.is_symlink():
@@ -150,13 +167,16 @@ def _extract_archive_atomically(
             raise
         if backup is not None:
             if backup.is_dir() and not backup.is_symlink():
-                shutil.rmtree(backup, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    _rmtree_force(backup)
             else:
                 backup.unlink()
     except BaseException:
         if tmp_inv is not None:
             tmp_inv.unlink(missing_ok=True)
-        shutil.rmtree(staging, ignore_errors=True)
+        if staging.exists():
+            with contextlib.suppress(OSError):
+                _rmtree_force(staging)
         raise
 
 

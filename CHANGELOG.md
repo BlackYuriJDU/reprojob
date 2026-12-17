@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `manifest.json` records the job's `PYTHONPATH` and `PYTHONHASHSEED` under `environment.job_python_env` (`null` when not set), since both change what a job imports or how it hashes.
+- `reprojob fetch` clears the write bits on fetched data files, so a job cannot change shared data through a `symlink` or `hardlink` mount by accident (a job running as root still can).
+- Configuration that reprojob finds by itself (`BUNDLE_INFO.json`, `reprojob.toml`, `reprojob.json`) is no longer read through a symlink, and a symlinked `pyproject.toml` is skipped. A file passed with `--config` or `REPROJOB_CONFIG` may still be a symlink.
+- `kaggle collect` says when the installed `kaggle` package cannot ask for the submitted kernel version and the latest version is collected instead.
 - On POSIX, processes a job leaves running in its process group are stopped when the job exits, before the result snapshot, so they cannot change results while they are recorded. `stderr.txt` notes when this happened.
 - `publish hf` warns in GitHub Actions when no Hugging Face namespace is set, because the Trusted Publisher exchange needs one and is skipped without it.
 - DESIGN.md says that `BUNDLE_INFO.json`'s `files_sha256` covers file names only, while `bundle_sha256` covers contents.
