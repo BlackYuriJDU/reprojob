@@ -769,6 +769,7 @@ class RegressionFixesTest(unittest.TestCase):
         mutating_script = (
             "import pathlib\n"
             "p = pathlib.Path('../../data-in/sample-data/data/x.csv')\n"
+            "p.chmod(0o644)\n"
             "p.write_text('mutated\\n')\n"
         )
         root = make_repo(
@@ -816,6 +817,7 @@ class RegressionFixesTest(unittest.TestCase):
 
         # Modify mounted file bytes without changing .reprojob-commit -> must fail
         data_file = root / "data-in" / "sample-data" / "data" / "x.csv"
+        data_file.chmod(0o644)  # fetched files are read-only
         data_file.write_text("second\n", encoding="utf-8")
         with self.assertRaisesRegex(run_mod.JobError, "inventory"):
             run_mod.run("reader", root, self.tmp / "out-tampered", data_mode="copy")
