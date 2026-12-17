@@ -316,6 +316,19 @@ class PublishTests(unittest.TestCase):
                 self.root, "demo-sample-a", COMMIT, config=TEST_PUB_CONFIG
             )
 
+    def test_hf_without_namespace_warns_that_trusted_publishing_is_skipped(self) -> None:
+        env = {"ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/token"}
+        err = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(publish, "hf_token", return_value=("", "none")) as token,
+            mock.patch("sys.stderr", err),
+            self.assertRaisesRegex(publish.PublishError, "no Hugging Face token"),
+        ):
+            publish.publish_hf(self.root, "demo-sample-a", COMMIT, config=TEST_PUB_CONFIG)
+        token.assert_called_once_with("")
+        self.assertIn("no Hugging Face namespace set", err.getvalue())
+
     def test_hf_token_exchange_and_fallback(self) -> None:
         seen: list[tuple[str, bytes | None]] = []
 

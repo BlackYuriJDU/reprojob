@@ -176,7 +176,7 @@ See [`examples/reprojob.toml`](examples/reprojob.toml) for a complete template:
 - **Hugging Face OIDC Trusted Publishers (recommended on GitHub Actions)**:
   1. Create the **private** dataset repository on Hugging Face first (OIDC Trusted Publisher tokens are repo-scoped, so `reprojob publish hf` skips `create_repo` and `create_tag` under OIDC auth).
   2. In that dataset's **Settings -> Trusted Publishers**, register your GitHub repository and workflow filename (e.g. `datapub.yml`).
-  3. Grant `permissions: id-token: write` in the workflow job (see [`examples/workflows/datapub.yml`](examples/workflows/datapub.yml)) and set `[publish].hf_namespace` or `REPROJOB_HF_NAMESPACE`.
+  3. Grant `permissions: id-token: write` in the workflow job (see [`examples/workflows/datapub.yml`](examples/workflows/datapub.yml)) and set `[publish].hf_namespace` or `REPROJOB_HF_NAMESPACE`. Without a namespace, `publish hf` warns and uses the token from the environment instead.
   4. If OIDC exchange fails or you run locally, `reprojob` falls back to `REPROJOB_HF_TOKEN` or `HF_TOKEN` (which can also create missing private repos and tags).
 
 ## Exit Codes

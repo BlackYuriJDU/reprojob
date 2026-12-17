@@ -1225,6 +1225,16 @@ def run(
             )
             try:
                 code = proc.wait(timeout=eff_timeout)
+                if os.name == "posix":
+                    # Stop processes the job left running so they cannot change
+                    # the work tree while it is being snapshotted.
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    else:
+                        se.write(b"reprojob: stopped processes the job left running\n")
+                        se.flush()
             except subprocess.TimeoutExpired:
                 if os.name == "posix":
                     try:

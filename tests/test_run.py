@@ -534,6 +534,38 @@ class RegressionFixesTest(unittest.TestCase):
                 with contextlib.suppress(OSError):
                     os.kill(gpid, signal.SIGKILL)
 
+    def test_processes_left_running_are_stopped_before_the_snapshot(self) -> None:
+        """A background process the job leaves behind is killed when the job exits."""
+        if os.name != "posix":
+            self.skipTest("POSIX process group kill test")
+        pid_file = self.tmp / "leftover.pid"
+        spawner = (
+            "import subprocess, sys\n"
+            "p = subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(2); open(\\'late.txt\\', \\'w\\').write(\\'x\\')'])\n"
+            f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(p.pid))\n"
+        )
+        job = toy_job(command=["{python}", "-c", spawner])
+        del job["expect_stdout"]
+        root = make_repo(self.tmp, {"bg": job})
+        out = self.tmp / "out-bg"
+        gpid = 0
+        try:
+            self.assertEqual(run_mod.run("bg", root, out, keep_work=True), 0)
+            gpid = int(pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 2.0
+            while _pid_is_alive(gpid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(_pid_is_alive(gpid), "leftover process is still running")
+            stderr = next(out.rglob("stderr.txt")).read_text(encoding="utf-8")
+            self.assertIn("stopped processes the job left running", stderr)
+            time.sleep(2.5)
+            self.assertEqual(list(out.rglob("late.txt")), [])
+        finally:
+            if gpid:
+                with contextlib.suppress(OSError):
+                    os.kill(gpid, signal.SIGKILL)
+
     def test_pid_is_alive_handles_zombies_and_fallback(self) -> None:
         """_pid_is_alive treats zombies as dead, running processes as alive, and falls back."""
         if os.name != "posix":
