@@ -76,6 +76,22 @@ class FetchDataTest(unittest.TestCase):
         self.assertEqual((out / "stdout.txt").read_text(encoding="utf-8").strip(), "1,2")
         self.assertEqual(m["results"], [])
 
+    def test_fetched_files_are_read_only(self) -> None:
+        """Fetched data files lose their write bits so a job cannot change them by accident."""
+        job = toy_job(data_branches=["sample-data"])
+        del job["expect_stdout"]
+        cfg_toml = '[data]\nallowed_branches = ["sample-data"]\n'
+        root = make_repo(self.tmp, {"d": job}, config_toml=cfg_toml)
+        remote, _ = self._remote_with_data("sample-data")
+        git(root, "remote", "add", "origin", str(remote))
+        fetch_mod.fetch("d", root)
+        dst = root / "data-in" / "sample-data"
+        for path in (dst / "data" / "x.csv", dst / ".reprojob-commit"):
+            self.assertEqual(path.stat().st_mode & 0o222, 0, path)
+        # A second fetch can still replace the read-only tree.
+        fetch_mod.fetch("d", root)
+        self.assertEqual((dst / "data" / "x.csv").read_text(encoding="utf-8"), "1,2\n")
+
     def test_fetch_removes_stale_files_on_refetch(self) -> None:
         """Re-fetching a data branch removes deleted and renamed files."""
         job = toy_job(data_branches=["sample-data"])

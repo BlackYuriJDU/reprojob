@@ -77,6 +77,8 @@ TIMEOUT_EXIT = 124
 MISMATCH_EXIT = 3
 MANIFEST_VERSION = 1
 
+# Python settings in the job's environment that are recorded in ``manifest.json``.
+JOB_PYTHON_ENV_RECORDED = ("PYTHONPATH", "PYTHONHASHSEED")
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 SYMLINK_PREFIX = "symlink:"
 
@@ -1295,6 +1297,9 @@ def run(
         )
     removed = sorted(set(before) - set(after))
     env_info = environment(root, python, lock_cfg)
+    # Variables that change which code a job imports or how it hashes: recorded so a
+    # rerun can tell whether it used the same setting (None means it was not set).
+    env_info["job_python_env"] = {name: env.get(name) for name in JOB_PYTHON_ENV_RECORDED}
     enforce = env_info["matches_lock"] is not False
     stdout_ok: bool | None = None
     if expected_stdout_bytes is not None:

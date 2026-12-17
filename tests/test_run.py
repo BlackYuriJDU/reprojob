@@ -137,6 +137,20 @@ class RunJobTest(unittest.TestCase):
             self.assertEqual(run_mod.sha256_file(out / "results" / r["path"]), r["sha256"])
         self.assertFalse((out / "work").exists())
 
+    def test_manifest_records_the_jobs_python_path_and_hash_seed(self) -> None:
+        """PYTHONPATH and PYTHONHASHSEED given to the job are recorded; unset ones are None."""
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHASHSEED")}
+        env["PYTHONPATH"] = "/opt/extra-libs"
+        out = self.tmp / "out"
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(run_mod.run("toy", root, out), 0)
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            m["environment"]["job_python_env"],
+            {"PYTHONPATH": "/opt/extra-libs", "PYTHONHASHSEED": None},
+        )
+
     def test_exit_codes(self) -> None:
         sleeps = toy_job(command=["{python}", "-c", "import time; time.sleep(30)"])
         del sleeps["expect_stdout"]
@@ -755,6 +769,7 @@ class RegressionFixesTest(unittest.TestCase):
         mutating_script = (
             "import pathlib\n"
             "p = pathlib.Path('../../data-in/sample-data/data/x.csv')\n"
+            "p.chmod(0o644)\n"
             "p.write_text('mutated\\n')\n"
         )
         root = make_repo(
@@ -802,6 +817,7 @@ class RegressionFixesTest(unittest.TestCase):
 
         # Modify mounted file bytes without changing .reprojob-commit -> must fail
         data_file = root / "data-in" / "sample-data" / "data" / "x.csv"
+        data_file.chmod(0o644)  # fetched files are read-only
         data_file.write_text("second\n", encoding="utf-8")
         with self.assertRaisesRegex(run_mod.JobError, "inventory"):
             run_mod.run("reader", root, self.tmp / "out-tampered", data_mode="copy")
