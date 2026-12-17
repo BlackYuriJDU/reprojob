@@ -18,8 +18,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
 from pathlib import Path
 
 from reprojob.config import ConfigError, ReprojobConfig, load_config
@@ -30,14 +28,17 @@ from reprojob.run import (
     _rmtree_force,
     compute_data_inventory,
     data_inventory_path,
+    data_lock,
     git_env,
     load_job,
     resolve_jobs_dir,
     safe_relpath,
+    sha256_file,
     validate_branch_name,
 )
 
 _COMMIT_HEX = re.compile(r"^[0-9a-f]{40}$")
+_SUM_LINE = re.compile(r"^([0-9a-f]{64}) [ *](\S.*)$")
 
 
 def _git_env(token: str | None) -> dict[str, str]:
@@ -57,24 +58,57 @@ def _git_env(token: str | None) -> dict[str, str]:
     return env
 
 
-@contextmanager
-def _fetch_lock(data_root: Path) -> Iterator[None]:
-    """Hold the data root's exclusive update lock until the descriptor closes."""
-    data_root.mkdir(parents=True, exist_ok=True)
-    path = data_root / ".reprojob-fetch.lock"
-    if path.is_symlink():
-        raise JobError(f"unsafe symlink at fetch lock {path}")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "r+b") as lock:
-        if os.name == "nt":  # pragma: no cover - Windows
-            import msvcrt
+def _fetch_lock(data_root: Path) -> contextlib.AbstractContextManager[None]:
+    """Hold the data root's exclusive update lock; runs hold it shared while they read data."""
+    return data_lock(data_root, shared=False)
 
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
 
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+def _check_sha256sums(tree: Path, branch: str) -> int:
+    """Check a fetched tree against its top-level ``SHA256SUMS``, if it has one.
+
+    Every listed file must exist inside ``tree`` as a regular file with the listed SHA-256.
+    Files the list does not name are allowed. Returns the number of files checked (0 when
+    there is no ``SHA256SUMS``) and raises :class:`JobError` naming every problem found.
+    """
+    sums = tree / "SHA256SUMS"
+    if sums.is_symlink():
+        raise JobError(f"data branch {branch!r}: SHA256SUMS is a symlink")
+    if not sums.is_file():
+        return 0
+    try:
+        text = sums.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise JobError(f"data branch {branch!r}: cannot read SHA256SUMS: {exc}") from exc
+    problems: list[str] = []
+    seen: set[str] = set()
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        m = _SUM_LINE.match(line.rstrip("\r"))
+        if not m:
+            problems.append(f"SHA256SUMS:{lineno}: not '<sha256>  <path>'")
+            continue
+        digest, raw_rel = m.group(1), m.group(2)
+        rel = raw_rel[2:] if raw_rel.startswith("./") else raw_rel
+        try:
+            rel = safe_relpath(rel, "SHA256SUMS path")
+        except JobError:
+            problems.append(f"SHA256SUMS:{lineno}: bad path {raw_rel!r}")
+            continue
+        if rel in seen:
+            problems.append(f"SHA256SUMS:{lineno}: repeated path {raw_rel!r}")
+            continue
+        seen.add(rel)
+        path = tree / rel
+        if path.is_symlink() or not path.is_file():
+            problems.append(f"listed but missing: {rel}")
+        elif sha256_file(path) != digest:
+            problems.append(f"SHA-256 differs: {rel}")
+    if problems:
+        raise JobError(
+            f"data branch {branch!r} does not match its SHA256SUMS:\n  " + "\n  ".join(problems)
+        )
+    return len(seen)
 
 
 def _make_files_read_only(tree: Path) -> None:
@@ -135,6 +169,7 @@ def _extract_archive_atomically(
             raise subprocess.CalledProcessError(
                 rc, proc.args, stderr=stderr_bytes.decode(errors="replace")
             )
+        _check_sha256sums(staging, branch)
         (staging / COMMIT_MARKER).write_text(commit + "\n", encoding="utf-8")
         _make_files_read_only(staging)
         inv = compute_data_inventory(staging, branch, commit)

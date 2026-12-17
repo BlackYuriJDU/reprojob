@@ -151,6 +151,33 @@ class RunJobTest(unittest.TestCase):
             {"PYTHONPATH": "/opt/extra-libs", "PYTHONHASHSEED": None},
         )
 
+    def test_job_output_is_capped(self) -> None:
+        """stdout.txt keeps at most max_log_bytes bytes and the manifest says it was cut."""
+        job = toy_job(command=["{python}", "-c", "print('x' * 1000)"])
+        del job["expect_stdout"]
+        root = make_repo(self.tmp, {"toy": job})
+        out = self.tmp / "out"
+        self.assertEqual(run_mod.run("toy", root, out, max_log_bytes=10), 0)
+        self.assertEqual((out / "stdout.txt").read_bytes(), b"x" * 10)
+        self.assertIn(b"output cut at 10 bytes", (out / "stderr.txt").read_bytes())
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(m["output_truncated"])
+        self.assertIsNone(m["post_run_error"])
+
+    def test_an_error_while_recording_results_keeps_the_manifest(self) -> None:
+        """An OSError after the job ends still leaves a manifest with the job's exit code."""
+        root = make_repo(self.tmp, {"toy": toy_job()})
+        out = self.tmp / "out"
+        with (
+            mock.patch.object(run_mod.shutil, "copy2", side_effect=OSError("disk full")),
+            self.assertRaisesRegex(run_mod.JobError, "disk full"),
+        ):
+            run_mod.run("toy", root, out)
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m["exit_code"], 0)
+        self.assertIn("disk full", m["post_run_error"])
+        self.assertFalse((out / "work").exists())
+
     def test_exit_codes(self) -> None:
         sleeps = toy_job(command=["{python}", "-c", "import time; time.sleep(30)"])
         del sleeps["expect_stdout"]

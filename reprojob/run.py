@@ -50,10 +50,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from reprojob.config import (
     VALID_DATA_MODES,
@@ -76,6 +77,8 @@ INVENTORY_DIR = ".reprojob-inventories"
 TIMEOUT_EXIT = 124
 MISMATCH_EXIT = 3
 MANIFEST_VERSION = 1
+# Most bytes kept in each of stdout.txt and stderr.txt.
+MAX_LOG_BYTES = 256 * 1024 * 1024
 
 # Python settings in the job's environment that are recorded in ``manifest.json``.
 JOB_PYTHON_ENV_RECORDED = ("PYTHONPATH", "PYTHONHASHSEED")
@@ -1121,6 +1124,123 @@ def _default_out_dir(root: Path, job: str) -> Path:
         raise JobError(f"cannot create output directory under {parent}: {exc}") from exc
 
 
+@contextlib.contextmanager
+def data_lock(data_root: Path, *, shared: bool) -> Iterator[None]:
+    """Hold the data root's lock: shared for a run reading data, exclusive for a fetch.
+
+    On Windows only ``reprojob fetch`` takes the lock (``msvcrt`` has no shared locks), so a
+    fetch there can still replace data under a running job.
+    """
+    data_root.mkdir(parents=True, exist_ok=True)
+    path = data_root / ".reprojob-fetch.lock"
+    if path.is_symlink():
+        raise JobError(f"unsafe symlink at fetch lock {path}")
+    if os.name == "nt" and shared:  # pragma: no cover - Windows
+        yield
+        return
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        if os.name == "nt":  # pragma: no cover - Windows
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+
+
+def _pump(src: IO[bytes], dst: IO[bytes], limit: int, state: dict[str, bool]) -> None:
+    """Copy ``src`` to ``dst`` until ``limit`` bytes are written, then read and drop the rest."""
+    written = 0
+    try:
+        while chunk := src.read(65536):
+            room = limit - written
+            if room > 0:
+                dst.write(chunk[:room])
+                written += min(room, len(chunk))
+            if len(chunk) > room:
+                state["truncated"] = True
+    except (OSError, ValueError):
+        pass
+
+
+def _execute(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    out: Path,
+    timeout: float,
+    max_log_bytes: int,
+) -> tuple[int, bool, bool]:
+    """Run ``cmd`` with output captured to ``out``; return (exit code, timed out, truncated).
+
+    Each of ``stdout.txt`` and ``stderr.txt`` keeps at most ``max_log_bytes`` bytes.
+    """
+    timed_out = False
+    state = {"truncated": False}
+    with (out / "stdout.txt").open("wb") as so, (out / "stderr.txt").open("wb") as se:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=(os.name == "posix"),
+            )
+        except OSError as exc:
+            se.write(f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode())
+            code = (
+                127
+                if isinstance(exc, FileNotFoundError)
+                else (126 if isinstance(exc, PermissionError) else 2)
+            )
+            return code, False, False
+        assert proc.stdout is not None and proc.stderr is not None
+        pumps = [
+            threading.Thread(target=_pump, args=(stream, dst, max_log_bytes, state), daemon=True)
+            for stream, dst in ((proc.stdout, so), (proc.stderr, se))
+        ]
+        for t in pumps:
+            t.start()
+        stopped_leftovers = False
+        try:
+            code = proc.wait(timeout=timeout)
+            if os.name == "posix":
+                # Stop processes the job left running so they cannot change
+                # the work tree while it is being snapshotted.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                else:
+                    stopped_leftovers = True
+        except subprocess.TimeoutExpired:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait()
+            timed_out, code = True, TIMEOUT_EXIT
+        for t in pumps:
+            # A process outside the job's group can keep a pipe open; do not wait on it forever.
+            t.join(timeout=30)
+        proc.stdout.close()
+        proc.stderr.close()
+        if stopped_leftovers:
+            se.write(b"reprojob: stopped processes the job left running\n")
+        if state["truncated"]:
+            se.write(f"reprojob: output cut at {max_log_bytes} bytes per stream\n".encode())
+    return code, timed_out, state["truncated"]
+
+
 def run(
     name: str,
     root: Path,
@@ -1131,10 +1251,12 @@ def run(
     config: ReprojobConfig | None = None,
     jobs_dir: Path | None = None,
     data_mode: str | None = None,
+    max_log_bytes: int = MAX_LOG_BYTES,
 ) -> int:
     """Execute job ``name`` from ``root``, writing results and ``manifest.json`` to ``out``.
 
-    ``timeout_seconds`` overrides ``timeout_minutes`` (intended for tests).
+    ``timeout_seconds`` overrides ``timeout_minutes`` (intended for tests). ``stdout.txt`` and
+    ``stderr.txt`` each keep at most ``max_log_bytes`` bytes.
     """
     if timeout_seconds is not None and timeout_seconds < 0:
         raise JobError("timeout_seconds must be non-negative")
@@ -1186,134 +1308,47 @@ def run(
     before = snapshot(work)
     before_exec = _executable_files(work, before)
     effective_data_mode = data_mode or spec.get("data_mode") or cfg.data.mode
-    data_commits, data_inputs = _mount_data_with_inventory(
-        root,
-        spec["data_branches"],
-        work,
-        data_dir=data_dir,
-        mode=effective_data_mode,
-    )
-    work_cwd = work / spec["workdir"]
-    if not work_cwd.is_dir():
-        raise JobError(f"workdir {spec['workdir']!r} is not a directory")
-    python = sys.executable
-    cmd = [python if c == "{python}" else c for c in spec["command"]]
-    env = job_environment(spec)
-    started, t0 = utc_now(), time.monotonic()
-    timed_out = False
-    with (out / "stdout.txt").open("wb") as so, (out / "stderr.txt").open("wb") as se:
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=work_cwd,
-                stdout=so,
-                stderr=se,
-                env=env,
-                start_new_session=(os.name == "posix"),
-            )
-        except OSError as exc:
-            se.write(f"reprojob: failed to execute {cmd[0]!r}: {exc}\n".encode())
-            se.flush()
-            code = (
-                127
-                if isinstance(exc, FileNotFoundError)
-                else (126 if isinstance(exc, PermissionError) else 2)
-            )
-        else:
-            eff_timeout = (
-                timeout_seconds
-                if timeout_seconds is not None
-                else spec["timeout_minutes"] * 60
-            )
-            try:
-                code = proc.wait(timeout=eff_timeout)
-                if os.name == "posix":
-                    # Stop processes the job left running so they cannot change
-                    # the work tree while it is being snapshotted.
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                    else:
-                        se.write(b"reprojob: stopped processes the job left running\n")
-                        se.flush()
-            except subprocess.TimeoutExpired:
-                if os.name == "posix":
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    except OSError:
-                        proc.kill()
-                else:
-                    proc.kill()
-                proc.wait()
-                timed_out, code = True, TIMEOUT_EXIT
-    wall = round(time.monotonic() - t0, 3)
-
+    data_guard = contextlib.ExitStack()
     if spec["data_branches"]:
-        data_root = root / data_dir
-        try:
-            for branch in spec["data_branches"]:
-                verify_data_inventory(data_root, branch, data_commits[branch])
-        except JobError:
-            if not keep_work:
-                _rmtree_force(work)
-            raise
-
-    mounted_paths = {f"{data_dir}/{branch}" for branch in spec["data_branches"]}
-    after = snapshot(work, skip_paths=mounted_paths)
-    after_exec = _executable_files(work, after)
-    results: list[dict[str, Any]] = []
-    result_symlinks: list[dict[str, str]] = []
-    excluded = 0
-    for rel, digest in sorted(after.items()):
-        mode_changed = rel in before and (rel in before_exec) != (rel in after_exec)
-        if before.get(rel) == digest and not mode_changed:
-            continue
-        if any(fnmatch.fnmatch(rel, g) for g in spec["results_exclude"]):
-            excluded += 1
-            continue
-        if digest.startswith(SYMLINK_PREFIX):
-            # Never follow a link the job made: record where it points instead.
-            result_symlinks.append(
-                {
-                    "path": rel,
-                    "target": digest[len(SYMLINK_PREFIX) :],
-                    "status": "changed" if rel in before else "new",
-                }
-            )
-            continue
-        dst = out / "results" / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(work / rel, dst)
-        results.append(
-            {
-                "path": rel,
-                "sha256": digest,
-                "bytes": dst.stat().st_size,
-                "status": "changed" if rel in before else "new",
-            }
+        # Shared with other runs; `reprojob fetch` takes it exclusively before it swaps data.
+        data_guard.enter_context(data_lock(root / data_dir, shared=True))
+    try:
+        data_commits, data_inputs = _mount_data_with_inventory(
+            root,
+            spec["data_branches"],
+            work,
+            data_dir=data_dir,
+            mode=effective_data_mode,
         )
-    removed = sorted(set(before) - set(after))
-    env_info = environment(root, python, lock_cfg)
-    # Variables that change which code a job imports or how it hashes: recorded so a
-    # rerun can tell whether it used the same setting (None means it was not set).
-    env_info["job_python_env"] = {name: env.get(name) for name in JOB_PYTHON_ENV_RECORDED}
-    enforce = env_info["matches_lock"] is not False
-    stdout_ok: bool | None = None
-    if expected_stdout_bytes is not None:
-        stdout_ok = (out / "stdout.txt").read_bytes() == expected_stdout_bytes
-    sums = {
-        rel: {"expected": h, "got": after.get(rel), "ok": after.get(rel) == h}
-        for rel, h in sorted(spec["expect_sha256"].items())
-    }
-    exact_ok = stdout_ok is not False and all(c["ok"] for c in sums.values())
-    if code == 0 and enforce and not exact_ok:
-        code = MISMATCH_EXIT
-    if not keep_work:
-        _rmtree_force(work)
-    manifest = {
+        work_cwd = work / spec["workdir"]
+        if not work_cwd.is_dir():
+            raise JobError(f"workdir {spec['workdir']!r} is not a directory")
+        python = sys.executable
+        cmd = [python if c == "{python}" else c for c in spec["command"]]
+        env = job_environment(spec)
+        started, t0 = utc_now(), time.monotonic()
+        code, timed_out, truncated = _execute(
+            cmd,
+            work_cwd,
+            env,
+            out,
+            timeout_seconds if timeout_seconds is not None else spec["timeout_minutes"] * 60,
+            max_log_bytes,
+        )
+        wall = round(time.monotonic() - t0, 3)
+
+        post_error: str | None = None
+        if spec["data_branches"]:
+            data_root = root / data_dir
+            try:
+                for branch in spec["data_branches"]:
+                    verify_data_inventory(data_root, branch, data_commits[branch])
+            except JobError as exc:
+                post_error = str(exc)
+    finally:
+        data_guard.close()
+
+    manifest: dict[str, Any] = {
         "manifest_version": MANIFEST_VERSION,
         "job": name,
         "job_file_sha256": hashlib.sha256(raw).hexdigest(),
@@ -1329,28 +1364,99 @@ def run(
         "wall_seconds": wall,
         "exit_code": code,
         "timed_out": timed_out,
-        "environment": env_info,
-        "inputs": {
-            "files": len(before),
-            "sha256_of_listing": hashlib.sha256(
-                json.dumps(before, sort_keys=True).encode()
-            ).hexdigest(),
-            "digests": before,
-        },
-        "results": results,
-        "result_symlinks": result_symlinks,
-        "results_excluded": excluded,
-        "stdout_matches_expected": stdout_ok,
-        "expected_sha256": sums,
-        "expected_sha256_all_ok": all(c["ok"] for c in sums.values()) if sums else None,
-        "exact_checks_enforced": enforce,
-        "removed_inputs": removed,
-        "stdout_sha256": sha256_file(out / "stdout.txt"),
-        "stderr_sha256": sha256_file(out / "stderr.txt"),
+        "output_truncated": truncated,
     }
-    (out / "manifest.json").write_text(
-        json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    results: list[dict[str, Any]] = []
+    result_symlinks: list[dict[str, str]] = []
+    exact_ok = True
+    try:
+        mounted_paths = {f"{data_dir}/{branch}" for branch in spec["data_branches"]}
+        after = snapshot(work, skip_paths=mounted_paths)
+        after_exec = _executable_files(work, after)
+        excluded = 0
+        for rel, digest in sorted(after.items()):
+            mode_changed = rel in before and (rel in before_exec) != (rel in after_exec)
+            if before.get(rel) == digest and not mode_changed:
+                continue
+            if any(fnmatch.fnmatch(rel, g) for g in spec["results_exclude"]):
+                excluded += 1
+                continue
+            if digest.startswith(SYMLINK_PREFIX):
+                # Never follow a link the job made: record where it points instead.
+                result_symlinks.append(
+                    {
+                        "path": rel,
+                        "target": digest[len(SYMLINK_PREFIX) :],
+                        "status": "changed" if rel in before else "new",
+                    }
+                )
+                continue
+            dst = out / "results" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(work / rel, dst)
+            results.append(
+                {
+                    "path": rel,
+                    "sha256": digest,
+                    "bytes": dst.stat().st_size,
+                    "status": "changed" if rel in before else "new",
+                }
+            )
+        removed = sorted(set(before) - set(after))
+        env_info = environment(root, python, lock_cfg)
+        # Variables that change which code a job imports or how it hashes: recorded so a
+        # rerun can tell whether it used the same setting (None means it was not set).
+        env_info["job_python_env"] = {name: env.get(name) for name in JOB_PYTHON_ENV_RECORDED}
+        enforce = env_info["matches_lock"] is not False
+        stdout_ok: bool | None = None
+        if expected_stdout_bytes is not None:
+            stdout_ok = not truncated and (out / "stdout.txt").read_bytes() == expected_stdout_bytes
+        sums = {}
+        for rel, h in sorted(spec["expect_sha256"].items()):
+            got = after.get(rel)
+            if got is None and any(rel.startswith(p + "/") for p in mounted_paths):
+                # Mounted data is left out of the snapshot; hash the expected file itself.
+                candidate = work / rel
+                if candidate.is_file():
+                    got = sha256_file(candidate)
+            sums[rel] = {"expected": h, "got": got, "ok": got == h}
+        exact_ok = stdout_ok is not False and all(c["ok"] for c in sums.values())
+        if code == 0 and enforce and not exact_ok:
+            code = MISMATCH_EXIT
+        manifest.update(
+            {
+                "exit_code": code,
+                "environment": env_info,
+                "inputs": {
+                    "files": len(before),
+                    "sha256_of_listing": hashlib.sha256(
+                        json.dumps(before, sort_keys=True).encode()
+                    ).hexdigest(),
+                    "digests": before,
+                },
+                "results": results,
+                "result_symlinks": result_symlinks,
+                "results_excluded": excluded,
+                "stdout_matches_expected": stdout_ok,
+                "expected_sha256": sums,
+                "expected_sha256_all_ok": all(c["ok"] for c in sums.values()) if sums else None,
+                "exact_checks_enforced": enforce,
+                "removed_inputs": removed,
+                "stdout_sha256": sha256_file(out / "stdout.txt"),
+                "stderr_sha256": sha256_file(out / "stderr.txt"),
+            }
+        )
+    except OSError as exc:
+        post_error = f"recording the results failed: {exc}"
+    finally:
+        if not keep_work:
+            with contextlib.suppress(OSError):
+                _rmtree_force(work)
+    manifest["post_run_error"] = post_error
+    manifest_path = out / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    if post_error is not None:
+        raise JobError(f"{post_error} (job exit {code}; manifest kept at {manifest_path})")
     if timed_out:
         note = " (timed out)"
     elif code == MISMATCH_EXIT:
