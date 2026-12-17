@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib.metadata
 import json
 import os
 import shutil
@@ -19,6 +20,9 @@ from unittest import mock
 from reprojob import run as run_mod
 from reprojob.config import ConfigError, DataConfig, LockConfig, ReprojobConfig
 from tests._helpers import as_lock_match, git, make_repo, toy_job
+
+# Lock tests pin the reprojob that is installed, so they keep passing after a version bump.
+INSTALLED = importlib.metadata.version("reprojob")
 
 REPO = Path(__file__).resolve().parent.parent
 _PROC_ROOT = Path("/proc")
@@ -293,7 +297,7 @@ class ConfigurableLockAndDataMountTest(unittest.TestCase):
                     data_branches=["sample-branch"],
                 ),
             },
-            lock_content="reprojob==0.1.0\n",
+            lock_content=f"reprojob=={INSTALLED}\n",
             lock_relpath="locks/custom.lock",
         )
         env_match = run_mod.environment(
@@ -302,7 +306,7 @@ class ConfigurableLockAndDataMountTest(unittest.TestCase):
             LockConfig(file="locks/custom.lock", python_prefix=py_ver, packages=("reprojob",)),
         )
         self.assertTrue(env_match["matches_lock"])
-        self.assertEqual(env_match["packages"]["reprojob"], "0.1.0")
+        self.assertEqual(env_match["packages"]["reprojob"], INSTALLED)
         self.assertEqual(env_match["lock_python_prefix"], py_ver)
 
         # Job with mismatched python_prefix records mismatch without enforcing
@@ -907,7 +911,7 @@ class RegressionFixesTest(unittest.TestCase):
                     "lock": {"file": "locks/req.lock", "python_prefix": py_ver, "packages": ["reprojob"]},
                 }
             },
-            lock_content="reprojob==0.1.0\n",
+            lock_content=f"reprojob=={INSTALLED}\n",
             lock_relpath="locks/req.lock",
         )
         spec_path = root / "jobs" / "advance.json"
