@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- On POSIX, processes a job leaves running in its process group are stopped when the job exits, before the result snapshot, so they cannot change results while they are recorded. `stderr.txt` notes when this happened.
+- `publish hf` warns in GitHub Actions when no Hugging Face namespace is set, because the Trusted Publisher exchange needs one and is skipped without it.
+- DESIGN.md says that `BUNDLE_INFO.json`'s `files_sha256` covers file names only, while `bundle_sha256` covers contents.
 - reprojob's own Git commands also ignore Git config passed in through the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`) unless `REPROJOB_GIT_CONFIG=inherit` is set. The fetch token is still passed this way.
 - Inside an extracted bundle, a `BUNDLE_INFO.json` `git_commit` that is not a full 40-character SHA is now a job error. Before, it was recorded as is and `kaggle verify` later failed with a confusing commit mismatch.
 - `reprojob kaggle collect` and `kaggle verify` warn when the job exited 0 but the kernel did not match the lock, or exact checks differed without being enforced. The new `--strict` option turns these warnings into exit `3`.

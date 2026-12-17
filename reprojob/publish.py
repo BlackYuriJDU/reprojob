@@ -367,6 +367,12 @@ def publish_hf(
         ref_label = branch or dataset
 
         if api is None:
+            if not eff_namespace and os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"):
+                print(
+                    "::warning::no Hugging Face namespace set (--namespace, publish.hf_namespace "
+                    "or REPROJOB_HF_NAMESPACE), so the Trusted Publisher exchange is skipped",
+                    file=sys.stderr,
+                )
             token, how = hf_token(
                 f"datasets/{eff_namespace}/{dataset}" if eff_namespace else ""
             )
