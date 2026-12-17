@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -91,6 +92,110 @@ class FetchDataTest(unittest.TestCase):
         # A second fetch can still replace the read-only tree.
         fetch_mod.fetch("d", root)
         self.assertEqual((dst / "data" / "x.csv").read_text(encoding="utf-8"), "1,2\n")
+
+    def _remote_with_sums(self, sums: str) -> tuple[Path, Path]:
+        """A project whose sample-data branch carries ``SHA256SUMS`` with the given text."""
+        job = toy_job(data_branches=["sample-data"])
+        del job["expect_stdout"]
+        cfg_toml = '[data]\nallowed_branches = ["sample-data"]\n'
+        root = make_repo(self.tmp, {"d": job}, config_toml=cfg_toml)
+        remote, _ = self._remote_with_data("sample-data")
+        (remote / "SHA256SUMS").write_text(sums, encoding="utf-8")
+        git(remote, "add", "-A")
+        git(remote, "commit", "-q", "-m", "sums")
+        git(root, "remote", "add", "origin", str(remote))
+        return root, remote
+
+    def test_fetch_checks_sha256sums_when_the_branch_has_one(self) -> None:
+        """A data branch with SHA256SUMS is fetched only when every listed file matches."""
+        good = hashlib.sha256(b"1,2\n").hexdigest()
+        root, _ = self._remote_with_sums(f"{good}  ./data/x.csv\n")
+        self.assertIn("sample-data", fetch_mod.fetch("d", root))
+
+    def test_fetch_refuses_data_that_does_not_match_its_sha256sums(self) -> None:
+        """A wrong digest, a missing listed file or a bad line stops the fetch, data untouched."""
+        wrong = "0" * 64
+        good = hashlib.sha256(b"1,2\n").hexdigest()
+        cases = {
+            "differs": f"{wrong}  data/x.csv\n",
+            "missing": f"{good}  data/x.csv\n{good}  data/gone.csv\n",
+            "not '<sha256>": "not a checksum line\n",
+            "bad path": f"{good}  ../x.csv\n",
+        }
+        for i, (needle, sums) in enumerate(cases.items()):
+            with self.subTest(needle):
+                self.tmp = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, self.tmp)
+                root, _ = self._remote_with_sums(sums)
+                with self.assertRaisesRegex(run_mod.JobError, needle):
+                    fetch_mod.fetch("d", root)
+                self.assertFalse((root / "data-in" / "sample-data").exists(), i)
+
+    def _fetched_job(self, job: dict) -> Path:  # type: ignore[type-arg]
+        job.pop("expect_stdout", None)
+        cfg_toml = '[data]\nallowed_branches = ["sample-data"]\n'
+        root = make_repo(self.tmp, {"d": job}, config_toml=cfg_toml)
+        remote, _ = self._remote_with_data("sample-data")
+        git(root, "remote", "add", "origin", str(remote))
+        fetch_mod.fetch("d", root)
+        return root
+
+    def test_changed_data_after_a_run_keeps_the_manifest(self) -> None:
+        """A run whose data no longer matches its inventory still writes manifest.json."""
+        script = (
+            "import os, pathlib\n"
+            'p = pathlib.Path("../../data-in/sample-data/data/x.csv").resolve()\n'
+            "os.chmod(p, 0o644)\n"
+            'p.write_text("changed\\n")\n'
+        )
+        root = self._fetched_job(
+            toy_job(data_branches=["sample-data"], command=["{python}", "-c", script])
+        )
+        out = self.tmp / "out"
+        with self.assertRaisesRegex(run_mod.JobError, "manifest kept"):
+            run_mod.run("d", root, out, data_mode="symlink")
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m["exit_code"], 0)
+        self.assertIn("do not match", m["post_run_error"])
+        self.assertFalse((out / "work").exists())
+
+    def test_expect_sha256_can_name_a_file_in_mounted_data(self) -> None:
+        """expect_sha256 checks a file under a data mount, which the snapshot leaves out."""
+        rel = "data-in/sample-data/data/x.csv"
+        digest = hashlib.sha256(b"1,2\n").hexdigest()
+        root = self._fetched_job(
+            toy_job(data_branches=["sample-data"], expect_sha256={rel: digest})
+        )
+        out = self.tmp / "out"
+        self.assertEqual(run_mod.run("d", root, out), 0)
+        m = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(m["expected_sha256"][rel], {"expected": digest, "got": digest, "ok": True})
+
+    @unittest.skipIf(os.name == "nt", "runs take no data lock on Windows")
+    def test_a_run_holds_the_data_lock_so_fetch_waits(self) -> None:
+        """While a job runs, the fetch lock cannot be taken exclusively."""
+        lock_path = self.tmp / "data-root-lock"
+        script = (
+            "import fcntl, os\n"
+            "fd = os.open(os.environ['LOCK_PATH'], os.O_RDWR)\n"
+            "try:\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "    print('free')\n"
+            "except BlockingIOError:\n"
+            "    print('held')\n"
+        )
+        root = self._fetched_job(
+            toy_job(
+                data_branches=["sample-data"],
+                command=["{python}", "-c", script],
+                env={"LOCK_PATH": str(lock_path)},
+            )
+        )
+        lock_path.unlink(missing_ok=True)
+        os.symlink(root / "data-in" / ".reprojob-fetch.lock", lock_path)
+        out = self.tmp / "out"
+        self.assertEqual(run_mod.run("d", root, out), 0)
+        self.assertEqual((out / "stdout.txt").read_text(encoding="utf-8").strip(), "held")
 
     def test_fetch_removes_stale_files_on_refetch(self) -> None:
         """Re-fetching a data branch removes deleted and renamed files."""
