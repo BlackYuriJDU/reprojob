@@ -179,11 +179,33 @@ class FetchDataTest(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertNotIn("Traceback", res.stderr)
 
-    def test_git_env_preserves_existing_git_config(self) -> None:
-        """_git_env appends token config instead of overwriting GIT_CONFIG_*."""
+    def test_git_env_drops_caller_git_config_by_default(self) -> None:
+        """Without REPROJOB_GIT_CONFIG=inherit, caller GIT_CONFIG_* never reaches reprojob's Git."""
         with mock.patch.dict(
             os.environ,
             {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "core.sshCommand",
+                "GIT_CONFIG_VALUE_0": "false",
+                "GIT_CONFIG_PARAMETERS": "'core.pager'='false'",
+            },
+            clear=False,
+        ):
+            os.environ.pop("REPROJOB_GIT_CONFIG", None)
+            env = fetch_mod._git_env("tok123")
+            plain = run_mod.git_env()
+        self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "http.https://github.com/.extraheader")
+        self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
+        for key in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_PARAMETERS"):
+            self.assertNotIn(key, plain)
+
+    def test_git_env_preserves_existing_git_config(self) -> None:
+        """With inherit, _git_env appends token config instead of overwriting GIT_CONFIG_*."""
+        with mock.patch.dict(
+            os.environ,
+            {
+                "REPROJOB_GIT_CONFIG": "inherit",
                 "GIT_CONFIG_COUNT": "1",
                 "GIT_CONFIG_KEY_0": "safe.directory",
                 "GIT_CONFIG_VALUE_0": "*",

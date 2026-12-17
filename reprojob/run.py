@@ -489,12 +489,20 @@ def job_environment(spec: dict[str, Any], base: dict[str, str] | None = None) ->
 def git_env(base: dict[str, str] | None = None) -> dict[str, str]:
     """Return the environment for Git commands reprojob runs.
 
-    System and global Git config are ignored and Git never prompts for credentials, unless
-    ``REPROJOB_GIT_CONFIG=inherit`` is set. Credentials for ``reprojob fetch`` come from
-    ``REPROJOB_GIT_TOKEN`` or ``GH_TOKEN``.
+    System and global Git config, and config passed in through ``GIT_CONFIG_COUNT``,
+    ``GIT_CONFIG_KEY_<n>``/``GIT_CONFIG_VALUE_<n>`` or ``GIT_CONFIG_PARAMETERS``, are ignored and
+    Git never prompts for credentials, unless ``REPROJOB_GIT_CONFIG=inherit`` is set.
+    Credentials for ``reprojob fetch`` come from ``REPROJOB_GIT_TOKEN`` or ``GH_TOKEN``.
     """
     env = dict(os.environ if base is None else base)
     if env.get("REPROJOB_GIT_CONFIG", "").strip().lower() != "inherit":
+        # Config passed in through the environment counts as outside config too.
+        for key in list(env):
+            upper = key.upper()
+            if upper in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS") or upper.startswith(
+                ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+            ):
+                del env[key]
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_GLOBAL"] = os.devnull
         env["GIT_TERMINAL_PROMPT"] = "0"
@@ -848,7 +856,13 @@ def git_commit(root: Path) -> str | None:
         if not isinstance(data, dict):
             return None
         commit = data.get("git_commit")
-        return commit if isinstance(commit, str) else None
+        if commit is None:
+            return None
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise JobError(
+                f"{info.name}: git_commit {commit!r} is not a 40-character lowercase commit SHA"
+            )
+        return commit
     try:
         res = subprocess.run(
             ["git", *GIT_SAFE_OPTIONS, "-C", str(root), "rev-parse", "HEAD"],
