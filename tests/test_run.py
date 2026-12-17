@@ -661,6 +661,14 @@ class RegressionFixesTest(unittest.TestCase):
         self.assertEqual(run_mod.main(["toy", "--root", str(bundle_root), "--out", str(out_bi)]), 0)
         self.assertTrue((out_bi / "manifest.json").is_file())
 
+        # (g) a BUNDLE_INFO.json git_commit that is not a full SHA is a job error, not a later
+        # verify mismatch
+        (bundle_root / "BUNDLE_INFO.json").write_text('{"git_commit": "abc123"}', encoding="utf-8")
+        with self.assertRaises(run_mod.JobError):
+            run_mod.git_commit(bundle_root)
+        out_bad = self.tmp / "bad-commit"
+        self.assertEqual(run_mod.main(["toy", "--root", str(bundle_root), "--out", str(out_bad)]), 2)
+
     def test_job_name_newline_list_jobs_tolerance_and_zero_timeout(self) -> None:
         """Newline job name rejected, non-job json skipped, timeout_seconds=0.0 honored."""
         sleeps = toy_job(command=["{python}", "-c", "import time; time.sleep(5)"])
